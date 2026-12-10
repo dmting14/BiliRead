@@ -1,0 +1,13 @@
+.venv/
+.local-marketplace/
+__pycache__/
+.env
+.env.*
+cookies*.txt
+.bench/
+.cache/
+models/
+*.onnx
+*.bin
+*.wav
+*.m4s
