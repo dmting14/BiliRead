@@ -1,19 +1,21 @@
 """Orchestrate one video part; return bounded pages of actual speech."""
 import asyncio
 import base64
+import importlib.util
 from datetime import datetime, timezone
 import json
 import os
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from mcp.types import ImageContent, TextContent
 
 from cache_store import cache_access, cache_key
-from media import extract_frames, model_path, run_asr
+from media import extract_frames, frame_mode, model_path, run_asr
+from pydantic import StrictFloat, StrictInt
 from subtitles import ContentError, platform_transcript
 from video_info import read_video
 
@@ -66,7 +68,9 @@ async def transcript(client, video, page, hints, language, prefer, force_asr):
                 raise
             fallback = exc.fields()
             enabled = os.getenv("BILIREAD_ASR")
-            if enabled == "0" or (enabled != "1" and not (model_path() / "am/final.mdl").is_file()):
+            if enabled == "0" or (enabled != "1" and (
+                    not (model_path() / "am/final.mdl").is_file() or
+                    not (os.getenv("BILIREAD_ASR_PYTHON") or importlib.util.find_spec("vosk")))):
                 return {"error": fallback, "asr": "disabled",
                         "setup": "本地转写已关闭" if enabled == "0" else "尚未完成语音识别安装，请重新运行 install.ps1"}
     if language and language.lower() not in {"zh", "zh-cn", "zh-hans", "ai-zh"}:
@@ -174,11 +178,14 @@ async def get_video_content(url: str, part: int | None = None, language: str = "
     return await read_content(url, part, language, prefer, force_asr, offset, limit, True)
 
 
-async def get_video_frames(url: str, part: int | None = None, count: int = 3) -> list:
-    """按需获取 1–4 个按时间均匀采样的 JPEG，以 MCP 图片内容块返回。"""
+async def get_video_frames(url: str, part: int | None = None, count: StrictInt = 3,
+                           mode: Literal["uniform", "scene", "timestamp"] | None = None,
+                           timestamps: list[StrictFloat] | None = None) -> list:
+    """按需返回带时间标记的 JPEG。默认 uniform 均匀取图；scene 检测镜头变化并去重，最多 count 张（1–4）。
+    已知时间请传 timestamps，例如 [50, 59.5]，按所选分 P 的秒数顺序取图（1–4 个，不受 count 影响）。
+    传 timestamps 时 mode 可省略或设为 timestamp。时间是采样目标，不是逐帧 PTS。"""
     try:
-        if not 1 <= count <= 4:
-            raise ContentError("invalid_options", "count 必须为 1–4")
+        mode = frame_mode(mode, count, timestamps)
         async with httpx.AsyncClient(headers=HEADERS, timeout=10) as client:
             context = {}
             info = await read_video(url, client, context=context)
@@ -191,10 +198,14 @@ async def get_video_frames(url: str, part: int | None = None, count: int = 3) ->
             if MEDIA_SLOT.locked():
                 raise ContentError("media_busy", "当前正在处理媒体，请稍后抽帧")
             async with MEDIA_SLOT:
-                frames = await extract_frames(client, info.data.bvid, page, count)
+                frames = await extract_frames(client, info.data.bvid, page, count, mode=mode, timestamps=timestamps)
             blocks = []
             for seconds, image in frames:
-                blocks.append(TextContent(type="text", text=f"{info.data.bvid} P{number} {seconds}s"))
+                stamp = f"{seconds:.3f}".rstrip("0").rstrip(".")
+                label = f"{info.data.bvid} P{number} {stamp}s"
+                if mode != "uniform":
+                    label += f" [{mode}]"
+                blocks.append(TextContent(type="text", text=label))
                 blocks.append(ImageContent(type="image", data=base64.b64encode(image).decode(), mimeType="image/jpeg"))
             return blocks
     except ContentError as exc:

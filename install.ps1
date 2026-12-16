@@ -1,4 +1,4 @@
-param([switch]$SkipPlugin, [switch]$SubtitlesOnly, [string]$ModelArchive)
+param([switch]$SkipPlugin, [switch]$SubtitlesOnly, [string]$ModelArchive, [switch]$SkipASR)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -9,7 +9,19 @@ try {
     }
     & $python -m pip install -r requirements.txt
     if ($LASTEXITCODE) { throw 'Base dependency installation failed' }
-    if (-not $SubtitlesOnly) {
+    if ($SkipASR -and -not $SubtitlesOnly) {
+        & $python -c @"
+from media import ffmpeg, ContentError
+try:
+    ffmpeg()
+except ContentError:
+    raise SystemExit(1)
+"@
+        if ($LASTEXITCODE) {
+            & $python -m pip install 'imageio-ffmpeg>=0.6,<1'
+            if ($LASTEXITCODE) { throw 'Frame decoder installation failed.' }
+        }
+    } elseif (-not $SubtitlesOnly) {
         Write-Output 'Preparing local Chinese speech recognition for videos without subtitles...'
         & (Join-Path $PSScriptRoot 'install-asr.ps1') -ModelArchive $ModelArchive
     }

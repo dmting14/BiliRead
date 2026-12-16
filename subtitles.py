@@ -1,6 +1,7 @@
 """Anonymous platform subtitle discovery, selection and bounded downloads."""
 import json
 import math
+import re
 from urllib.parse import urlsplit
 
 import httpx
@@ -41,15 +42,26 @@ def asset_url(raw, domains):
     return value
 
 
-async def receive(client, url, limit, params=None, file=None):
+async def receive(client, url, limit, params=None, file=None, *, byte_range=None):
     data = bytearray()
     size = 0
+    headers = {}
+    if byte_range is not None:
+        first, last = byte_range
+        headers = {"Range": f"bytes={first}-{last}", "Accept-Encoding": "identity"}
     try:
-        async with client.stream("GET", url, params=params, follow_redirects=False) as r:
+        async with client.stream("GET", url, params=params, headers=headers, follow_redirects=False) as r:
             try:
                 check_http(r)
             except ReadFailure as exc:
                 raise ContentError(exc.kind, str(exc), r.status_code) from None
+            if byte_range is not None:
+                if r.status_code == 200:
+                    return None  # Range unsupported. Do not consume the full body here.
+                if (r.status_code != 206 or r.headers.get("content-encoding", "identity") != "identity"
+                        or not re.fullmatch(rf"bytes {first}-{last}/(?:[0-9]+|\*)", r.headers.get("content-range", ""))):
+                    raise ContentError("invalid_range", "媒体服务器返回的片段范围不符", r.status_code)
+                limit = min(limit, last-first+1)
             async for chunk in r.aiter_bytes(65536):
                 size += len(chunk)
                 if size > limit:
@@ -58,6 +70,8 @@ async def receive(client, url, limit, params=None, file=None):
                     data.extend(chunk)
                 else:
                     file.write(chunk)
+            if byte_range is not None and size != last-first+1:
+                raise ContentError("invalid_range", "媒体片段不完整", r.status_code)
     except httpx.RequestError as exc:
         error = network_error(exc)
         raise ContentError(error.kind, error.message) from None

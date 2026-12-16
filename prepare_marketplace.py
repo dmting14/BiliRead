@@ -15,8 +15,8 @@ if __name__ == "__main__":
     marketplace = root / ".local-marketplace"
     plugin = marketplace / "plugins" / "biliread"
     write_json(plugin / ".codex-plugin" / "plugin.json", {
-        "name": "biliread", "version": "1.0.0-rc.1",
-        "description": "读取视频元数据、字幕及可选本地转写与画面", "mcpServers": "./.mcp.json",
+        "name": "biliread", "version": "1.1.0",
+        "description": "读取 B 站字幕、可选中文转写与按时间或场景采样的画面", "mcpServers": "./.mcp.json",
     })
     write_json(plugin / ".mcp.json", {"mcpServers": {"biliread": {
         "command": sys.executable, "args": [str(root / "server.py")],
