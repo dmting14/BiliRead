@@ -7,14 +7,15 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 
 from cache_store import app_dir
 from dash_ranges import download_fragments
+from media_temp import media_workspace
 from subtitles import ContentError, api_data, asset_url, receive
 
 MAX_SECONDS = 3600
 MEDIA_LIMIT = 64 * 1024 * 1024
+FRAGMENT_TOLERANCE = 0.250
 
 
 def model_path():
@@ -111,8 +112,8 @@ async def run_asr(client, bvid, page):
     if python == sys.executable and not importlib.util.find_spec("vosk"):
         raise ContentError("asr_missing", "语音识别组件不完整，请重新运行 install.ps1")
     decoder = ffmpeg()
-    with tempfile.TemporaryDirectory(prefix="biliread-") as tmp:
-        media, wav = Path(tmp) / "audio.m4s", Path(tmp) / "audio.wav"
+    with media_workspace() as tmp:
+        media, wav = tmp / "audio.m4s", tmp / "audio.wav"
         await download_dash(client, bvid, page, "audio", media)
         await process([decoder, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
                        "-f", "mov", "-i", str(media), "-t", str(MAX_SECONDS), "-vn", "-ac", "1",
@@ -204,22 +205,33 @@ async def scan_scenes(decoder, media, duration, count):
 async def extract_frames(client, bvid, page, count, *, mode=None, timestamps=None):
     duration = page.duration_seconds
     mode = frame_mode(mode, count, timestamps, duration)
+    # Uniform targets are known before fetching media. Keep the original whole
+    # seconds and collapse repeats for very short videos.
+    times = timestamps
+    if mode == "uniform":
+        times = list(dict.fromkeys(i * duration // count for i in range(count)))
     decoder = ffmpeg()
     frames = []
-    with tempfile.TemporaryDirectory(prefix="biliread-") as tmp:
-        media = Path(tmp) / "video.m4s"
-        fragments = await download_dash(client, bvid, page, "video", media, timestamps=timestamps)
-        if mode == "timestamp":
-            times = timestamps
-        elif mode == "scene":
+    with media_workspace() as tmp:
+        media = tmp / "video.m4s"
+        fragments = await download_dash(client, bvid, page, "video", media, timestamps=times)
+        if mode == "scene":
             times = await scan_scenes(decoder, media, duration, count)
-        else:
-            times = list(dict.fromkeys(int(i * duration / count) for i in range(count)))
         for index, at in enumerate(times):
-            image = Path(tmp) / f"{index}.jpg"
+            image = tmp / f"{index}.jpg"
             # Isolated fragments keep their original presentation timestamps.
             seek = ["-copyts"] if fragments else ["-ss", str(at)]
-            select = f"select=gte(t\\,{at})," if fragments else ""
+            select = ""
+            if fragments:
+                # -copyts retains the original track clock, unlike -ss.
+                target = at + fragments.origin
+                # The last frame may still be on screen at the requested time.
+                # Only let a nearby frame reach tpad. It repeats the final image
+                # at EOF only, so a real frame at/after the target always wins.
+                earliest = max(0, target - FRAGMENT_TOLERANCE)
+                select = (f"select=gte(t\\,{earliest:.9f}),"
+                          "tpad=stop_mode=clone:stop_duration=1,"
+                          f"select=gte(t\\,{target:.9f}),")
             source = fragments[at] if fragments else media
             await process([decoder, "-nostdin", "-v", "error", *seek, "-protocol_whitelist",
                            "file,pipe", "-threads", "1", "-filter_threads", "1", "-f", "mov", "-i", str(source),

@@ -65,6 +65,17 @@ class FrameTests(unittest.IsolatedAsyncioTestCase):
                 await extract_frames(None, "", SimpleNamespace(duration_seconds=4), 3, timestamps=[4])
             download.assert_not_called()
 
+    async def test_uniform_plans_ranges_before_downloading(self):
+        for duration, count, expected in [(109, 4, [0, 27, 54, 81]), (260, 3, [0, 86, 173]),
+                                          (2, 4, [0, 1]), (1, 4, [0]), (3600, 1, [0])]:
+            with (self.subTest(duration=duration, count=count),
+                  patch("media.ffmpeg", return_value="ffmpeg"),
+                  patch("media.download_dash", side_effect=ContentError("stop", "planned")) as download):
+                with self.assertRaises(ContentError):
+                    await extract_frames(None, "", SimpleNamespace(duration_seconds=duration), count)
+                download.assert_awaited_once()
+                self.assertEqual(download.await_args.kwargs["timestamps"], expected)
+
     async def test_ffmpeg_end_to_end(self):
         try:
             decoder = ffmpeg()
@@ -83,6 +94,7 @@ class FrameTests(unittest.IsolatedAsyncioTestCase):
             args = (None, "", SimpleNamespace(duration_seconds=60), 4)
             with patch("media.download_dash", side_effect=local) as download:
                 shots = await extract_frames(*args, mode="scene")
+                self.assertIsNone(download.await_args.kwargs["timestamps"])
                 self.assertEqual([t for t, _ in shots], [11, 23.5, 39, 56.5])
                 with patch("media.scan_scenes") as scan:
                     even = await extract_frames(*args)

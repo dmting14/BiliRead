@@ -5,6 +5,7 @@ from mcp.types import ToolAnnotations
 
 from video import echo_video_url
 from video_info import get_video_info
+from media_temp import cleanup_media
 from content import get_transcript_segment, get_video_content, get_video_frames, get_video_transcript
 import logging
 
@@ -19,4 +20,5 @@ server.tool(annotations=ToolAnnotations(readOnlyHint=True))(get_transcript_segme
 server.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)(get_video_frames)
 
 if __name__ == "__main__":
+    cleanup_media()
     server.run(transport="stdio")

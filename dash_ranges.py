@@ -5,6 +5,14 @@ import struct
 from subtitles import ContentError, receive
 
 
+class FragmentMap(dict):
+    """Map part-relative seconds to byte ranges or files, retaining the track's PTS origin."""
+
+    def __init__(self, origin, *args):
+        super().__init__(*args)
+        self.origin = origin
+
+
 def fragment_ranges(index, offset, times):
     """Parse a single flat MP4 sidx. Return None for unsupported layouts."""
     if len(index) < 32 or index[4:8] != b"sidx" or index[8] not in (0, 1):
@@ -13,12 +21,14 @@ def fragment_ranges(index, offset, times):
     cursor = 40 if index[8] else 32
     if size != len(index) or size < cursor or not scale:
         return None
-    pts, gap = struct.unpack_from(">QQ" if index[8] else ">II", index, 20)
+    first_pts, gap = struct.unpack_from(">QQ" if index[8] else ">II", index, 20)
     count, = struct.unpack_from(">H", index, cursor-2)
     if cursor + 12 * count != size:
         return None
     start = offset + size + gap
-    found = {}
+    # Match the full-track -ss seek, which counts from the beginning of the track.
+    found = FragmentMap(first_pts / scale)
+    pts = 0
     for length, ticks, sap in struct.iter_unpack(">III", index[cursor:]):
         if not ticks or not 0 < length < 2**31 or start + length >= 2**63:
             return None
@@ -62,4 +72,4 @@ async def download_fragments(client, url, stream, times, target, limit):
             if await receive(client, url, limit, file=out, byte_range=bounds) is None:
                 raise ContentError("invalid_range", "媒体服务器未按请求返回片段")
         files[bounds] = path
-    return {t: files[ranges[t]] for t in times}, used
+    return FragmentMap(ranges.origin, {t: files[ranges[t]] for t in times}), used
