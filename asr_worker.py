@@ -6,7 +6,7 @@ import sys
 import wave
 
 
-def recognize(model_path, wav_path):
+def recognize(model_path, wav_path, progress=None):
     from vosk import KaldiRecognizer, Model, SetLogLevel
 
     SetLogLevel(-1)
@@ -17,6 +17,9 @@ def recognize(model_path, wav_path):
             raise ValueError("expected mono PCM16 at 16 kHz")
         recognizer = KaldiRecognizer(model, 16000)
         recognizer.SetWords(True)
+        total = audio.getnframes()
+        if progress:
+            progress(0, total)
 
         def append(raw):
             words = json.loads(raw).get("result", [])
@@ -29,13 +32,19 @@ def recognize(model_path, wav_path):
         while chunk := audio.readframes(4000):
             if recognizer.AcceptWaveform(chunk):
                 append(recognizer.Result())
+            if progress and audio.tell() % 80000 == 0:  # 5 seconds of audio
+                progress(audio.tell(), total)
         append(recognizer.FinalResult())
     return rows
 
 
 if __name__ == "__main__":
+    def report(done, total):
+        # Keep stdout reserved for the final transcript.
+        print("BILIREAD_PROGRESS", done, total, file=sys.stderr, flush=True)
+
     wav = Path(sys.argv[2]).resolve()
     # Windows Vosk 0.3.45 can fail on a non-ASCII native model filename.
     # Python changes directory using the wide-character API in this worker only.
     os.chdir(sys.argv[1])
-    print(json.dumps(recognize(".", wav), ensure_ascii=True))
+    print(json.dumps(recognize(".", wav, report), ensure_ascii=True))

@@ -42,7 +42,7 @@ def asset_url(raw, domains):
     return value
 
 
-async def receive(client, url, limit, params=None, file=None, *, byte_range=None):
+async def receive(client, url, limit, params=None, file=None, *, byte_range=None, on_bytes=None):
     data = bytearray()
     size = 0
     headers = {}
@@ -70,6 +70,8 @@ async def receive(client, url, limit, params=None, file=None, *, byte_range=None
                     data.extend(chunk)
                 else:
                     file.write(chunk)
+                    if on_bytes:
+                        on_bytes(size)
             if byte_range is not None and size != last-first+1:
                 raise ContentError("invalid_range", "媒体片段不完整", r.status_code)
     except httpx.RequestError as exc:

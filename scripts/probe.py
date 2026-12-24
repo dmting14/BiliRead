@@ -49,12 +49,14 @@ async def main():
             response = await session.call_tool("get_video_content", {"url": url, "limit": 1,
                                                                      "force_asr": args.force_asr})
             data = response.structuredContent or {}
-            while data.get("status") == "processing" and time.monotonic()-started < 1300:
-                await asyncio.sleep(10)
-                response = await session.call_tool("get_transcript_segment",
-                                                   {"handle": data["handle"], "limit": 1})
-                data = response.structuredContent or {}
             meta = data.pop("metadata", {})
+            while data.get("status") == "processing" and time.monotonic()-started < 1300:
+                print(json.dumps({k: data[k] for k in (
+                    "stage", "elapsed_seconds", "stage_elapsed_seconds", "seconds_since_update",
+                    "downloaded_bytes", "audio_processed_seconds", "audio_total_seconds", "audio_percent"
+                ) if k in data}), flush=True)
+                response = await session.call_tool("get_transcript_segment", data["next_args"])
+                data = response.structuredContent or {}
             print(json.dumps({"input": url, "pages": meta.get("page_count"), "mcp_error": response.isError,
                               "seconds": round(time.monotonic()-started, 2), **data}, ensure_ascii=False), flush=True)
 

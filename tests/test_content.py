@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 import cache_store
-from content import get_transcript_segment, get_video_content, get_video_frames, page_number
-from media import download_dash
+from content import ASRProgress, get_transcript_segment, get_video_content, get_video_frames, page_number
+from media import download_dash, process
 from subtitles import ContentError, asset_url, classify, receive, segments_from
 from test_video_info import BV, fixture
 from video_info import Page
@@ -130,19 +131,98 @@ class ContentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pending_job_and_offline_page(self):
         proceed = asyncio.Event()
-        async def slow_asr(*args):
+        ready = asyncio.Event()
+
+        async def slow_asr(client, bv, page, progress):
+            progress.enter("transcribing", 900)
+            progress.audio(160000, 640000)
+            ready.set()
             await proceed.wait()
             return {"content_source": "local_asr", "language": "zh", "segments": segments_from(self.body)}
-        with patch("content.run_asr", side_effect=slow_asr), patch("content.WAIT_SECONDS", 0):
-            first = await self.read()
+        with patch("content.run_asr", side_effect=slow_asr) as worker, patch("content.WAIT_SECONDS", 0):
+            first = await self.read(offset=1, limit=1)
             self.assertEqual(first["status"], "processing")
+            self.assertEqual(first["next_tool"], "get_transcript_segment")
+            self.assertEqual(first["next_args"], dict(handle=first["handle"], offset=1, limit=1, wait_seconds=20))
+            await asyncio.wait_for(ready.wait(), 2)
             count = len(self.calls)
-            self.assertEqual((await get_transcript_segment(first["handle"]))["status"], "processing")
+            pending = await get_transcript_segment(first["handle"])
+            self.assertEqual(pending["status"], "processing")
+            self.assertEqual(pending["stage"], "transcribing")
+            self.assertEqual(pending["audio_percent"], 25)
+            self.assertEqual(pending["audio_processed_seconds"], 10)
+            self.assertEqual(pending["stage_timeout_seconds"], 900)
+            self.assertNotIn("error", pending)
+            cancelled = asyncio.create_task(get_transcript_segment(**first["next_args"]))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
+            second = asyncio.create_task(get_transcript_segment(**first["next_args"]))
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
             proceed.set()
-            await asyncio.sleep(0.05)
-            second = await get_transcript_segment(first["handle"], offset=1, limit=1)
+            second = await asyncio.wait_for(second, 2)
             self.assertEqual(second["segments"][0]["text"], "第二段")
+            self.assertIn("elapsed_seconds", second)
+            worker.assert_awaited_once()
             self.assertEqual(len(self.calls), count)
+
+    async def test_long_poll_timeout_and_final_error(self):
+        proceed = asyncio.Event()
+
+        async def stalled(client, bv, page, progress):
+            progress.enter("downloading", 120)
+            progress.downloaded(65536)
+            await proceed.wait()
+            raise ContentError("download_timeout", "媒体下载超过 120 秒")
+
+        with patch("content.run_asr", side_effect=stalled), patch("content.WAIT_SECONDS", 0):
+            first = await self.read()
+            pending = await get_transcript_segment(first["handle"], wait_seconds=1)
+            self.assertEqual(pending["downloaded_bytes"], 65536)
+            self.assertGreaterEqual(pending["elapsed_seconds"], 0)
+            self.assertNotIn("audio_percent", pending)
+            proceed.set()
+            failed = await get_transcript_segment(**pending["next_args"])
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["stage"], "downloading")
+            self.assertEqual(failed["stage_timeout_seconds"], 120)
+            self.assertEqual(failed["error"]["kind"], "download_timeout")
+            self.assertNotIn("next_args", failed)
+
+    async def test_invalid_wait_and_unexpected_failure(self):
+        for value in [-1, True, 1.5, 21]:
+            bad = await get_transcript_segment("a"*64, wait_seconds=value)
+            self.assertEqual(bad["error"]["kind"], "invalid_options")
+        with patch("content.run_asr", side_effect=RuntimeError("private path")):
+            failed = await self.read()
+            self.assertEqual(failed["error"]["kind"], "asr_internal")
+            self.assertNotIn("private path", str(failed))
+
+    async def test_progress_stream_separate_from_transcript(self):
+        progress = ASRProgress()
+        progress.enter("transcribing", 900)
+        code = ("import sys; print('BILIREAD_PROGRESS 80000 320000', file=sys.stderr); "
+                "print('BILIREAD_PROGRESS 99 0', file=sys.stderr); "
+                "print('private path', file=sys.stderr); print('x'*80000)")
+        out = await process([sys.executable, "-c", code], 10, "asr_failed", on_audio=progress.audio)
+        self.assertEqual(out.strip(), b"x"*80000)
+        self.assertEqual(progress.snapshot()["audio_percent"], 25)
+        self.assertNotIn("private path", str(progress.snapshot()))
+
+    async def test_stage_clocks_and_worker_timeout(self):
+        with patch("content.time.monotonic", side_effect=[10, 10, 13, 17, 22]):
+            progress = ASRProgress()
+            progress.enter("transcribing", 900)
+            progress.audio(80000, 160000)
+            state = progress.snapshot()
+        self.assertEqual((state["elapsed_seconds"], state["stage_elapsed_seconds"],
+                          state["seconds_since_update"]), (12, 9, 5))
+        with self.assertRaises(ContentError) as error:
+            await process([sys.executable, "-c", "import time;time.sleep(5)"],
+                          0.2, "asr_failed", on_audio=progress.audio)
+        self.assertEqual(error.exception.kind, "processing_timeout")
 
     async def test_frames_are_mcp_image_blocks(self):
         client = self.Client(transport=httpx.MockTransport(self.handler))

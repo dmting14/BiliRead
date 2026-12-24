@@ -16,6 +16,9 @@ from subtitles import ContentError, api_data, asset_url, receive
 MAX_SECONDS = 3600
 MEDIA_LIMIT = 64 * 1024 * 1024
 FRAGMENT_TOLERANCE = 0.250
+DOWNLOAD_TIMEOUT = 120
+DECODE_TIMEOUT = 180
+ASR_TIMEOUT = 900
 
 
 def model_path():
@@ -35,17 +38,34 @@ def ffmpeg():
     return binary
 
 
-async def process(args, timeout, kind):
+async def process(args, timeout, kind, *, on_audio=None):
     try:
         proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.DEVNULL,
                                                     stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.DEVNULL)
+                                                    stderr=asyncio.subprocess.PIPE if on_audio else asyncio.subprocess.DEVNULL)
     except OSError:
         raise ContentError(kind, "无法启动本地处理程序") from None
+
+    async def read_progress():
+        # Drain native diagnostics without exposing paths or untrusted text to the caller.
+        async for line in proc.stderr:
+            fields = line.split()
+            if (len(fields) == 3 and fields[0] == b"BILIREAD_PROGRESS"
+                    and all(x.isdigit() and len(x) <= 10 for x in fields[1:])):
+                done, total = map(int, fields[1:])
+                if 0 <= done <= total and total:
+                    on_audio(done, total)
+
+    async def collect():
+        if on_audio is None:
+            return (await proc.communicate())[0]
+        out, _, _ = await asyncio.gather(proc.stdout.read(), read_progress(), proc.wait())
+        return out
+
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out = await asyncio.wait_for(collect(), timeout)
     except asyncio.TimeoutError:
-        raise ContentError("processing_timeout", "本地处理超时") from None
+        raise ContentError("processing_timeout", f"本地处理超过 {timeout} 秒") from None
     finally:
         if proc.returncode is None:
             if os.name == "nt":
@@ -66,7 +86,7 @@ async def process(args, timeout, kind):
     return out
 
 
-async def download_dash(client, bvid, page, mode, target, *, timestamps=None):
+async def download_dash(client, bvid, page, mode, target, *, timestamps=None, progress=None):
     if page.duration_seconds > MAX_SECONDS:
         raise ContentError("duration_limit", "单个分 P 超过 60 分钟")
     data = await api_data(client, "/x/player/playurl", {
@@ -95,16 +115,19 @@ async def download_dash(client, bvid, page, mode, target, *, timestamps=None):
                 return paths
         if stream["bandwidth"] * page.duration_seconds / 8 > MEDIA_LIMIT - used:
             raise ContentError("size_limit", "所选最低码率流预计超出 64 MiB")
+        if progress:
+            progress.enter("downloading", DOWNLOAD_TIMEOUT)
         with target.open("wb") as out:
-            await receive(client, url, MEDIA_LIMIT - used, file=out)
+            await receive(client, url, MEDIA_LIMIT - used, file=out,
+                          on_bytes=progress.downloaded if progress else None)
 
     try:
-        return await asyncio.wait_for(transfer(), 120)
+        return await asyncio.wait_for(transfer(), DOWNLOAD_TIMEOUT)
     except asyncio.TimeoutError:
-        raise ContentError("download_timeout", "媒体下载超过 120 秒") from None
+        raise ContentError("download_timeout", f"媒体下载超过 {DOWNLOAD_TIMEOUT} 秒") from None
 
 
-async def run_asr(client, bvid, page):
+async def run_asr(client, bvid, page, progress=None):
     model = model_path()
     if not (model / "am" / "final.mdl").is_file():
         raise ContentError("model_missing", "找不到中文语音模型，请检查模型目录或重新运行 install.ps1")
@@ -114,12 +137,16 @@ async def run_asr(client, bvid, page):
     decoder = ffmpeg()
     with media_workspace() as tmp:
         media, wav = tmp / "audio.m4s", tmp / "audio.wav"
-        await download_dash(client, bvid, page, "audio", media)
+        await download_dash(client, bvid, page, "audio", media, progress=progress)
+        if progress:
+            progress.enter("decoding", DECODE_TIMEOUT)
         await process([decoder, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
                        "-f", "mov", "-i", str(media), "-t", str(MAX_SECONDS), "-vn", "-ac", "1",
-                       "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], 180, "decode_failed")
+                       "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], DECODE_TIMEOUT, "decode_failed")
+        if progress:
+            progress.enter("transcribing", ASR_TIMEOUT)
         raw = await process([python, str(Path(__file__).with_name("asr_worker.py")), str(model), str(wav)],
-                            900, "asr_failed")
+                            ASR_TIMEOUT, "asr_failed", on_audio=progress.audio if progress else None)
         rows = json.loads(raw)
         if not rows:
             raise ContentError("no_speech", "模型未识别出语音")
